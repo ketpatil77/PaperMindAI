@@ -136,7 +136,45 @@ class RagService:
             min_score=0.05,
         )
 
-        if not hits:
+        chunk_ids = [cid for cid, _ in hits]
+        score_map = dict(hits)
+        rows = []
+        if chunk_ids:
+            rows = (
+                await db.execute(
+                    select(PaperChunk, ResearchPaper.title)
+                    .join(ResearchPaper, ResearchPaper.id == PaperChunk.paper_id)
+                    .where(PaperChunk.id.in_(chunk_ids), PaperChunk.user_id == user.id)
+                )
+            ).all()
+
+        chunk_lookup = {chunk.id: (chunk, title) for chunk, title in rows}
+        ordered_contexts = []
+        valid_citations = []
+
+        for cid in chunk_ids:
+            if cid not in chunk_lookup:
+                continue
+            chunk, paper_title = chunk_lookup[cid]
+            # Cache hits may disappear before the database lookup. Number only
+            # verified excerpts so the model's source index matches the citation.
+            idx = len(valid_citations) + 1
+            ordered_contexts.append(
+                f"[Source {idx}] Paper: {paper_title} | Page: {chunk.page_number} | ChunkID: {chunk.id}\n"
+                f"{chunk.content}"
+            )
+            valid_citations.append(
+                {
+                    "paper_id": chunk.paper_id,
+                    "paper_title": paper_title,
+                    "page_number": chunk.page_number,
+                    "chunk_id": chunk.id,
+                    "excerpt": chunk.content[:320],
+                    "score": score_map.get(cid, 0.0),
+                }
+            )
+
+        if not valid_citations:
             assistant_msg = Message(
                 conversation_id=conv.id,
                 user_id=user.id,
@@ -154,39 +192,6 @@ class RagService:
             await db.refresh(user_msg)
             await db.refresh(assistant_msg)
             return user_msg, assistant_msg
-
-        chunk_ids = [cid for cid, _ in hits]
-        score_map = dict(hits)
-        rows = (
-            await db.execute(
-                select(PaperChunk, ResearchPaper.title)
-                .join(ResearchPaper, ResearchPaper.id == PaperChunk.paper_id)
-                .where(PaperChunk.id.in_(chunk_ids), PaperChunk.user_id == user.id)
-            )
-        ).all()
-
-        chunk_lookup = {chunk.id: (chunk, title) for chunk, title in rows}
-        ordered_contexts = []
-        valid_citations = []
-
-        for idx, cid in enumerate(chunk_ids, start=1):
-            if cid not in chunk_lookup:
-                continue
-            chunk, paper_title = chunk_lookup[cid]
-            ordered_contexts.append(
-                f"[Source {idx}] Paper: {paper_title} | Page: {chunk.page_number} | ChunkID: {chunk.id}\n"
-                f"{chunk.content}"
-            )
-            valid_citations.append(
-                {
-                    "paper_id": chunk.paper_id,
-                    "paper_title": paper_title,
-                    "page_number": chunk.page_number,
-                    "chunk_id": chunk.id,
-                    "excerpt": chunk.content[:320],
-                    "score": score_map.get(cid, 0.0),
-                }
-            )
 
         # Include last 4 conversation turns for continuity
         prior_messages = (
