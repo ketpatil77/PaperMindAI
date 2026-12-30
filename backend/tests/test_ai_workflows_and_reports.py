@@ -9,7 +9,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from sqlalchemy import text
 
+from app.core.database import engine as app_engine
 from tests.test_api_and_isolation import make_sample_pdf_bytes, wait_for_paper_status
 
 
@@ -21,6 +23,19 @@ def make_tiny_wav_base64() -> str:
         w.setframerate(16000)
         w.writeframes(b"\x00\x00" * 400)
     return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+@pytest.mark.asyncio
+async def test_integration_database_initializes_wal_before_background_connections(test_engine):
+    # The integration schema must already use WAL before any concurrent connection
+    # attempts to open it; switching a live rollback-journal DB to WAL can fail.
+    async with test_engine.connect() as request_connection:
+        assert (await request_connection.execute(text("PRAGMA journal_mode"))).scalar_one() == "wal"
+        await request_connection.execute(text("BEGIN"))
+        await request_connection.execute(text("SELECT COUNT(*) FROM users"))
+        async with app_engine.connect() as background_connection:
+            assert (await background_connection.execute(text("PRAGMA journal_mode"))).scalar_one() == "wal"
+            assert (await background_connection.execute(text("PRAGMA foreign_keys"))).scalar_one() == 1
 
 
 @pytest.mark.asyncio
